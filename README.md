@@ -9,7 +9,8 @@ revision tasks.
 - PDF upload with up to 5,000 words imported for the current pilot.
 - Text editing mode with no microphone or Whisper dependency.
 - Optional Socratic Oracle voice mode using local Whisper speech-to-text.
-- Local Ollama/LLaMA response generation.
+- vLLM text generation with an optional Ollama configuration.
+- Pollable text and image-critique turns with a shared inference queue.
 - Streaming bot responses in voice mode.
 - Session persistence to JSON and text exports in `conversations/`.
 
@@ -45,22 +46,17 @@ For macOS voice mode, PyAudio needs the Homebrew PortAudio headers:
 env -u HOMEBREW_BOTTLE_DOMAIN -u HOMEBREW_API_DOMAIN HOMEBREW_NO_AUTO_UPDATE=1 brew install portaudio
 ```
 
-The app expects Ollama to be running locally. The preferred default model is
-`qwen3:14b`, and you can switch to any installed model on the upload page:
+The app defaults to a vLLM service on port 8001. Run the web app from the
+repository root after the model service starts:
 
 ```bash
-ollama serve
-ollama pull qwen3:14b
-ollama pull llama3.1
-ollama pull gemma4:e4b
+vllm serve Qwen/Qwen2.5-7B-Instruct --port 8001
+python app.py
 ```
 
-To use a different installed model or Ollama host, set:
-
-```bash
-export OLLAMA_MODEL=qwen3:14b
-export OLLAMA_BASE_URL=http://127.0.0.1:11434
-```
+See [the work-trial guide](DELIVERABLES.md) for remote model settings, the queue,
+vision inference, and benchmarking. To use an existing Ollama installation,
+set `TEXT_BACKEND=ollama` before starting the web app.
 
 Socratic Oracle voice mode defaults to Whisper `small.en` for better transcription. The first
 startup preloads it and may download the model once. To choose a faster model or
@@ -73,7 +69,7 @@ export PRELOAD_WHISPER_MODEL=0
 
 For Socratic Oracle sessions, the model prompt uses a compact paper anchor
 (detected Abstract when available, otherwise a synthesized abstract-like anchor
-when Ollama is available, otherwise the opening words) plus recent conversation
+when a model server is available, otherwise the opening words) plus recent conversation
 memory. Text editing mode still uses the fuller imported essay excerpt for
 revision tasks.
 
@@ -110,7 +106,7 @@ the backend.
 
 ## API
 
-- `GET /health` - server/Ollama/session status.
+- `GET /health` - server, model and session status.
 - `POST /upload-pdf` - upload the essay PDF.
 - `POST /start-session` - start a text or voice session.
 - `GET /session-state` - current in-memory session state for the UI.
@@ -127,7 +123,8 @@ the backend.
 ```text
 app.py                      FastAPI app and session routes
 modules/pdf_parser.py       PDF text extraction
-modules/ollama_client.py    Ollama prompt and streaming client
+modules/ollama_client.py    Shared prompts and optional Ollama transport
+modules/vllm_client.py      vLLM request and stream transport
 modules/whisper_stt.py      Optional local Whisper STT
 modules/conversation_manager.py
 static/index.html           PDF upload and mode selection

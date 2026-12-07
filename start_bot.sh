@@ -5,6 +5,9 @@ echo "  Socratic Oracle - Startup Script"
 echo "=========================================="
 echo ""
 
+export TEXT_BACKEND="${TEXT_BACKEND:-vllm}"
+export VLLM_MODEL="${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
+export VLLM_BASE_URL="${VLLM_BASE_URL:-http://127.0.0.1:8001/v1}"
 export OLLAMA_MODEL="${OLLAMA_MODEL:-qwen3:14b}"
 export OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-http://127.0.0.1:11434}"
 export WHISPER_MODEL="${WHISPER_MODEL:-small}"
@@ -20,47 +23,16 @@ if [ -d "venv" ]; then
     echo ""
 fi
 
-# Check if Ollama is running
-echo "Checking Ollama status..."
-if curl -s "${OLLAMA_BASE_URL}/api/tags" > /dev/null 2>&1; then
-    echo "✓ Ollama is running"
-else
-    echo "✗ Ollama is not running!"
-    echo "  Checked: ${OLLAMA_BASE_URL}"
-    echo ""
-    echo "Please start Ollama in another terminal:"
-    echo "  ollama serve"
-    echo ""
-    read -p "Press Enter after starting Ollama, or Ctrl+C to exit..."
+# The application can still serve its pages if the model service is starting.
+endpoint="${VLLM_BASE_URL}/models"
+auth=()
+if [ "${TEXT_BACKEND}" = "ollama" ]; then
+    endpoint="${OLLAMA_BASE_URL}/api/tags"
+elif [ -n "${VLLM_API_KEY:-}" ]; then
+    auth=(-H "Authorization: Bearer ${VLLM_API_KEY}")
 fi
-
-# Check if the configured Ollama model is available
-echo ""
-echo "Checking for ${OLLAMA_MODEL} model..."
-model_found=0
-while read -r model_name _; do
-    if [ "${model_name}" = "${OLLAMA_MODEL}" ]; then
-        model_found=1
-        break
-    fi
-
-    if [[ "${OLLAMA_MODEL}" != *:* && "${model_name}" == "${OLLAMA_MODEL}:"* ]]; then
-        model_found=1
-        break
-    fi
-done < <(ollama list | tail -n +2)
-
-if [ "${model_found}" -eq 1 ]; then
-    echo "✓ ${OLLAMA_MODEL} model found"
-else
-    echo "⚠ ${OLLAMA_MODEL} model not found."
-    echo ""
-    echo "You can still start the app and choose any installed model in the browser."
-    echo "To install the preferred default:"
-    echo "  ollama pull ${OLLAMA_MODEL}"
-    echo ""
-    echo "Or start with a different preferred model:"
-    echo "  OLLAMA_MODEL=<model-name> ./start_bot.sh"
+if ! curl -fsS --max-time 5 "${auth[@]}" "$endpoint" > /dev/null; then
+    echo "Model service unavailable at $endpoint. See DELIVERABLES.md for startup commands."
 fi
 
 # Check Python dependencies

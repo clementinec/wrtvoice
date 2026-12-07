@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Socratic Oracle capacity</title>
+<style>
+body { font: 1rem system-ui, sans-serif; margin: 4rem auto; max-width: 38rem; padding: 0 1rem; }
+dl { display: grid; grid-template-columns: 1fr auto; gap: .9rem; }
+dd { margin: 0; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>Inference capacity</h1>
+<dl>
+<dt>Active users</dt><dd id="active_users">—</dd>
+<dt>Active inference requests</dt><dd id="active_inferences">—</dd>
+<dt>Inference slots</dt><dd id="capacity">—</dd>
+<dt>Queued requests</dt><dd id="queue_depth">—</dd>
+<dt>Estimated wait for the queue</dt><dd id="estimated_wait_seconds">—</dd>
+</dl>
+<p id="status" role="status"></p>
+<script>
+async function refresh() {
+    try {
+        const response = await fetch('/admin/api/stats', {cache: 'no-store'});
+        if (!response.ok) throw new Error('Could not load capacity metrics');
+        const metrics = await response.json();
+        for (const [key, value] of Object.entries(metrics)) {
+            const cell = document.getElementById(key);
+            if (cell) cell.textContent = value === null ? 'Awaiting samples' :
+                key === 'estimated_wait_seconds' ? value + ' s' : value;
+        }
+        document.getElementById('status').textContent = '';
+    } catch (error) {
+        document.getElementById('status').textContent = 'Could not load capacity metrics. Retrying…';
+    } finally {
+        setTimeout(refresh, 3000);
+    }
+}
+refresh();
+</script>
+</body>
+</html>

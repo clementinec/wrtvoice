@@ -462,7 +462,7 @@
         <div class="model-settings">
             <label for="ollamaModel">LLM model</label>
             <select class="model-select" id="ollamaModel"></select>
-            <p class="model-hint" id="modelHint">Checking installed Ollama models...</p>
+            <p class="model-hint" id="modelHint">Checking available models…</p>
         </div>
 
         <div class="voice-settings hidden" id="voiceSettings" style="margin-top: 16px; text-align: left;">
@@ -495,7 +495,7 @@
 
         <div class="footer">
             <span class="status-indicator inactive" id="ollamaStatus"></span>
-            <span id="ollamaText">Checking Ollama...</span>
+            <span id="ollamaText">Checking model server…</span>
             <button class="footer-action" id="recheckBtn" type="button">Recheck</button>
         </div>
     </div>
@@ -626,7 +626,7 @@
             if (installed) {
                 modelHint.textContent = `Using ${modelName} for this session.`;
             } else {
-                modelHint.textContent = `${modelName} is not installed yet. Run: ollama pull ${modelName}`;
+                modelHint.textContent = `${modelName} is unavailable on the configured model server.`;
             }
 
             isOllamaReady = installedModels.length > 0 && installed;
@@ -655,15 +655,15 @@
 
                 if (data.ollama_connected && isModelInstalled(selectedOllamaModel())) {
                     ollamaStatus.className = 'status-indicator active';
-                    ollamaText.textContent = `Ollama ready (${selectedOllamaModel()})`;
+                    ollamaText.textContent = `Model ready (${selectedOllamaModel()})`;
                     isOllamaReady = true;
                 } else if (data.ollama_connected) {
                     ollamaStatus.className = 'status-indicator inactive';
-                    ollamaText.textContent = `Ollama connected; selected model is not installed.`;
+                    ollamaText.textContent = `Model server connected. The selected model is unavailable.`;
                     isOllamaReady = false;
                 } else {
                     ollamaStatus.className = 'status-indicator inactive';
-                    ollamaText.textContent = `Ollama not available at ${data.ollama_base_url || 'localhost:11434'}. Start it with ollama serve.`;
+                    ollamaText.textContent = `Model server unavailable at ${data.ollama_base_url || 'the configured endpoint'}.`;
                     isOllamaReady = false;
                     installedModels = [];
                     renderModelSelector();

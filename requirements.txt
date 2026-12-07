@@ -6,3 +6,4 @@ SpeechRecognition
 torch
 numpy
 openai-whisper
+Pillow
