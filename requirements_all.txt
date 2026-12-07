@@ -32,3 +32,4 @@ PyMuPDF
 
 # Utilities
 python-dotenv
+Pillow

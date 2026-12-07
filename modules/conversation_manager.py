@@ -8,6 +8,7 @@ import os
 from datetime import datetime, timezone
 from typing import List, Dict, Optional
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 class ConversationManager:
@@ -103,6 +104,20 @@ class ConversationManager:
 
         return message
 
+    def add_turn(self, student_text: str, bot_text: str, image: Optional[Dict] = None) -> None:
+        """Persist both sides of a completed turn in one file replacement."""
+        start = len(self.conversation)
+        timestamp = datetime.now(timezone.utc).isoformat()
+        student = {"timestamp": timestamp, "speaker": "student", "text": student_text}
+        if image:
+            student["image"] = image
+        self.conversation.extend([student, {"timestamp": timestamp, "speaker": "bot", "text": bot_text}])
+        try:
+            self.save_session()
+        except Exception:
+            del self.conversation[start:]
+            raise
+
     def get_conversation_history(self, last_n: Optional[int] = None) -> List[Dict]:
         """
         Get conversation history.
@@ -168,8 +183,18 @@ class ConversationManager:
             "bot_messages": sum(1 for msg in self.conversation if msg['speaker'] == 'bot')
         }
 
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(session_data, f, indent=2, ensure_ascii=False)
+        destination = Path(filepath)
+        temp_path = None
+        try:
+            with NamedTemporaryFile(
+                dir=destination.parent, suffix=".tmp", mode="w", encoding="utf-8", delete=False,
+            ) as f:
+                temp_path = Path(f.name)
+                json.dump(session_data, f, indent=2, ensure_ascii=False)
+            temp_path.replace(destination)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
         return filepath
 

@@ -3,7 +3,10 @@ PDF Parser Module
 Extracts essay text from PDF files for context initialization.
 """
 
-import PyPDF2
+try:
+    import pypdf as PyPDF2
+except ImportError:
+    import PyPDF2
 import os
 import re
 import shutil

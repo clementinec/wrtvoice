@@ -1,5 +1,8 @@
 # Quick Start Guide - Socratic Oracle
 
+For the default vLLM configuration, see [the work-trial guide](DELIVERABLES.md#1-vllm-migration).
+The steps below use an existing Ollama installation. Set `TEXT_BACKEND=ollama` in the shell that starts the web app.
+
 ## Prerequisites Check
 
 ✅ **Ollama installed**: `/usr/local/bin/ollama`

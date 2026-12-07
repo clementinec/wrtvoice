@@ -16,10 +16,16 @@ import shutil
 import time
 from datetime import datetime, timezone
 from typing import Optional
+from uuid import uuid4
+
+from modules.browser_sessions import BrowserSessions, browser_runtime
+from modules.inference_queue import InferenceQueue
+from modules.pilot_api import PilotAPI
+from modules.vision_critique import make_vision_client
+from modules.vllm_client import VLLMClient
 
 from modules.pdf_parser import PDFParser
 from modules.ollama_client import OllamaClient
-from modules.conversation_manager import ConversationManager
 
 
 PDF_CONTEXT_WORD_LIMIT = 5000
@@ -47,24 +53,31 @@ app = FastAPI(title="Socratic Oracle")
 # Mount static files
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-# Global instances
-conversation_manager = ConversationManager(storage_dir="conversations")
-ollama_client = OllamaClient()
+def make_text_client():
+    backend = os.getenv("TEXT_BACKEND", "vllm").lower()
+    if backend == "ollama":
+        return OllamaClient()
+    if backend == "vllm":
+        return VLLMClient()
+    raise ValueError("TEXT_BACKEND must be vllm or ollama")
 
-# Session state
-current_session = {
-    "pdf_uploaded": False,
-    "pdf_context": "",
-    "paper_anchor": "",
-    "paper_anchor_source": "",
-    "socratic_memory": "",
-    "pdf_metadata": {},
-    "pdf_context_stats": {},
-    "session_active": False,
-    "mode": "voice",
-    "ollama_model": ollama_client.model,
-    "whisper_stt": None
-}
+
+def new_browser_state(model):
+    return {
+        "pdf_uploaded": False, "pdf_context": "", "paper_anchor": "",
+        "paper_anchor_source": "", "socratic_memory": "", "pdf_metadata": {},
+        "pdf_context_stats": {}, "session_active": False, "mode": "voice",
+        "ollama_model": model, "whisper_stt": None,
+    }
+
+
+inference_queue = InferenceQueue(int(os.getenv("MAX_CONCURRENT_INFERENCES", "10")))
+browser_sessions = {}
+microphone_lock = asyncio.Lock()
+app.add_middleware(
+    BrowserSessions, make_client=make_text_client, new_state=new_browser_state,
+    root="conversations/browser", sessions=browser_sessions,
+)
 
 SESSION_MODES = {"voice", "text"}
 RECOMMENDED_OLLAMA_MODELS = [
@@ -86,7 +99,7 @@ def normalize_session_mode(mode: str) -> str:
 
 def normalize_ollama_model(model: Optional[str]) -> str:
     """Normalize the requested Ollama model name."""
-    normalized = (model or ollama_client.model or OllamaClient.DEFAULT_MODEL).strip()
+    normalized = (model or browser_runtime.get().client.model or browser_runtime.get().client.DEFAULT_MODEL).strip()
     if not normalized:
         raise HTTPException(status_code=400, detail="Ollama model is required")
     return normalized
@@ -120,29 +133,19 @@ def get_whisper_stt_class():
 
 def stop_active_voice_session() -> None:
     """Stop any active Whisper listener before replacing or ending a session."""
-    whisper_stt = current_session.get("whisper_stt")
+    whisper_stt = browser_runtime.get().state.get("whisper_stt")
     if whisper_stt:
         whisper_stt.stop_listening()
-        current_session["whisper_stt"] = None
+        browser_runtime.get().state["whisper_stt"] = None
 
 
 def reset_runtime_session() -> None:
     """Clear active runtime state so one session cannot leak into the next."""
     stop_active_voice_session()
-    current_session.update({
-        "pdf_uploaded": False,
-        "pdf_context": "",
-        "paper_anchor": "",
-        "paper_anchor_source": "",
-        "socratic_memory": "",
-        "pdf_metadata": {},
-        "pdf_context_stats": {},
-        "session_active": False,
-        "mode": "voice",
-        "ollama_model": ollama_client.model,
-        "whisper_stt": None
-    })
-    conversation_manager.reset()
+    runtime = browser_runtime.get()
+    runtime.client = make_text_client()
+    runtime.state.update(new_browser_state(runtime.client.model))
+    browser_runtime.get().conversation.reset()
 
 
 def public_context_stats(context_stats: dict) -> dict:
@@ -207,16 +210,17 @@ def synthesize_paper_anchor(pdf_context: str, model: Optional[str] = None) -> di
     This is best-effort. If Ollama is unavailable or generation fails, callers
     should fall back to the opening words rather than fail the upload.
     """
+    client = make_text_client()
     model_name = normalize_ollama_model(model)
-    if not ollama_client.check_connection():
+    if not client.check_connection():
         return {
             "text": "",
             "source": "synthesis_failed",
             "words": 0,
-            "error": f"Ollama is not available at {ollama_client.base_url}"
+            "error": f"The model server is not available at {client.base_url}"
         }
 
-    if not ollama_client.model_available(model=model_name):
+    if not client.model_available(model=model_name):
         return {
             "text": "",
             "source": "synthesis_failed",
@@ -224,7 +228,7 @@ def synthesize_paper_anchor(pdf_context: str, model: Optional[str] = None) -> di
             "error": f"Ollama model '{model_name}' is not installed"
         }
 
-    previous_model = ollama_client.model
+    previous_model = client.model
     excerpt = trim_words(pdf_context, PDF_CONTEXT_WORD_LIMIT)
     messages = [
         {
@@ -243,8 +247,8 @@ def synthesize_paper_anchor(pdf_context: str, model: Optional[str] = None) -> di
     ]
 
     try:
-        ollama_client.set_model(model_name)
-        result = ollama_client.chat(
+        client.set_model(model_name)
+        result = client.chat(
             messages,
             options={
                 "temperature": 0.2,
@@ -254,7 +258,7 @@ def synthesize_paper_anchor(pdf_context: str, model: Optional[str] = None) -> di
             }
         )
     finally:
-        ollama_client.set_model(previous_model)
+        client.set_model(previous_model)
 
     if result.get("error"):
         return {
@@ -320,22 +324,22 @@ def store_processed_pdf(
     if paper_anchor.get("synthesis_error"):
         context_summary["paper_anchor_synthesis_error"] = paper_anchor["synthesis_error"]
 
-    current_session["pdf_uploaded"] = True
-    current_session["pdf_context"] = context_stats["text"]
-    current_session["paper_anchor"] = paper_anchor["text"]
-    current_session["paper_anchor_source"] = paper_anchor["source"]
-    current_session["socratic_memory"] = ""
-    current_session["pdf_metadata"] = pdf_metadata
-    current_session["session_active"] = False
-    current_session["pdf_metadata"]["filename"] = filename
-    current_session["pdf_metadata"]["words_extracted"] = context_summary["words_extracted"]
-    current_session["pdf_metadata"]["total_words"] = context_summary["total_words"]
-    current_session["pdf_metadata"]["word_limit"] = context_summary["word_limit"]
-    current_session["pdf_metadata"]["truncated"] = context_summary["truncated"]
-    current_session["pdf_metadata"]["paper_anchor_source"] = paper_anchor["source"]
-    current_session["pdf_metadata"]["paper_anchor_words"] = paper_anchor["words"]
-    current_session["pdf_metadata"]["paper_anchor_synthesis_attempted"] = paper_anchor.get("synthesis_attempted", False)
-    current_session["pdf_context_stats"] = context_summary
+    browser_runtime.get().state["pdf_uploaded"] = True
+    browser_runtime.get().state["pdf_context"] = context_stats["text"]
+    browser_runtime.get().state["paper_anchor"] = paper_anchor["text"]
+    browser_runtime.get().state["paper_anchor_source"] = paper_anchor["source"]
+    browser_runtime.get().state["socratic_memory"] = ""
+    browser_runtime.get().state["pdf_metadata"] = pdf_metadata
+    browser_runtime.get().state["session_active"] = False
+    browser_runtime.get().state["pdf_metadata"]["filename"] = filename
+    browser_runtime.get().state["pdf_metadata"]["words_extracted"] = context_summary["words_extracted"]
+    browser_runtime.get().state["pdf_metadata"]["total_words"] = context_summary["total_words"]
+    browser_runtime.get().state["pdf_metadata"]["word_limit"] = context_summary["word_limit"]
+    browser_runtime.get().state["pdf_metadata"]["truncated"] = context_summary["truncated"]
+    browser_runtime.get().state["pdf_metadata"]["paper_anchor_source"] = paper_anchor["source"]
+    browser_runtime.get().state["pdf_metadata"]["paper_anchor_words"] = paper_anchor["words"]
+    browser_runtime.get().state["pdf_metadata"]["paper_anchor_synthesis_attempted"] = paper_anchor.get("synthesis_attempted", False)
+    browser_runtime.get().state["pdf_context_stats"] = context_summary
 
     return {
         "success": True,
@@ -364,30 +368,25 @@ def pdf_extraction_error(context_summary: dict) -> str:
 
 
 def ollama_model_hint(model: Optional[str] = None) -> str:
-    """Return a command hint for installing the configured Ollama model."""
-    model_name = model or ollama_client.model
-    return f"Run `ollama pull {model_name}` or choose an installed model."
+    client = browser_runtime.get().client
+    model_name = model or client.model
+    if isinstance(client, VLLMClient):
+        return f"Serve {model_name} with vLLM and configure VLLM_BASE_URL."
+    return f"To install the selected model, run: ollama pull {model_name}"
 
 
 def ensure_ollama_ready(model: Optional[str] = None) -> None:
-    """Raise a user-actionable error when Ollama cannot serve this app."""
+    client = browser_runtime.get().client
     model_name = normalize_ollama_model(model)
-    if not ollama_client.check_connection():
-        raise HTTPException(
-            status_code=503,
-            detail=f"Ollama server not available at {ollama_client.base_url}. Start it with `ollama serve`."
-        )
-
-    if not ollama_client.model_available(model=model_name):
-        raise HTTPException(
-            status_code=503,
-            detail=f"Ollama model '{model_name}' is not installed. {ollama_model_hint(model_name)}"
-        )
+    if not client.check_connection():
+        raise HTTPException(503, f"Model server unavailable at {client.base_url}. {ollama_model_hint(model_name)}")
+    if not client.model_available(model=model_name):
+        raise HTTPException(503, f"Model {model_name} is unavailable. {ollama_model_hint(model_name)}")
 
 
 def prompt_history_without_latest_student(student_text: str) -> list:
     """Return recent history without duplicating the latest student turn."""
-    history = conversation_manager.get_conversation_history(last_n=10)
+    history = browser_runtime.get().conversation.get_conversation_history(last_n=10)
     if not history:
         return []
 
@@ -439,7 +438,7 @@ def build_socratic_memory() -> str:
     This is deliberately rule-based rather than an extra LLM call, so it keeps
     voice latency predictable while still anchoring follow-up questions.
     """
-    history = conversation_manager.get_conversation_history(last_n=12)
+    history = browser_runtime.get().conversation.get_conversation_history(last_n=12)
     recent_student_points = []
     recent_oracle_questions = []
 
@@ -478,21 +477,21 @@ def build_socratic_memory() -> str:
 def refresh_socratic_memory() -> str:
     """Refresh in-memory and saved-session Socratic state."""
     memory = build_socratic_memory()
-    current_session["socratic_memory"] = memory
-    if conversation_manager.pdf_metadata is not None:
-        conversation_manager.pdf_metadata["socratic_memory"] = memory
+    browser_runtime.get().state["socratic_memory"] = memory
+    if browser_runtime.get().conversation.pdf_metadata is not None:
+        browser_runtime.get().conversation.pdf_metadata["socratic_memory"] = memory
     return memory
 
 
 def voice_context() -> str:
     """Build the compact context sent to Socratic voice models."""
-    paper_anchor = current_session.get("paper_anchor") or trim_words(
-        current_session["pdf_context"],
+    paper_anchor = browser_runtime.get().state.get("paper_anchor") or trim_words(
+        browser_runtime.get().state["pdf_context"],
         PAPER_ANCHOR_WORD_LIMIT
     )
-    anchor_source = current_session.get("paper_anchor_source") or "opening"
+    anchor_source = browser_runtime.get().state.get("paper_anchor_source") or "opening"
     socratic_memory = build_socratic_memory()
-    current_session["socratic_memory"] = socratic_memory
+    browser_runtime.get().state["socratic_memory"] = socratic_memory
 
     return (
         f"Paper anchor ({anchor_source}; stable short context, not the full essay):\n"
@@ -506,32 +505,44 @@ def session_context_for_mode(mode: str) -> str:
     """Return a mode-appropriate essay context slice for model calls."""
     if mode == "voice":
         return voice_context()
-    return current_session["pdf_context"]
+    return browser_runtime.get().state["pdf_context"]
 
 
 def active_model_context_word_count() -> int:
     """Return the number of essay-context words sent for the active mode."""
-    return len(session_context_for_mode(current_session["mode"]).split())
+    return len(session_context_for_mode(browser_runtime.get().state["mode"]).split())
 
 
-def stream_bot_response(student_text: str):
+def build_bot_stream(student_text: str):
     """Return the mode-appropriate Ollama async stream for a student turn."""
     conversation_history = prompt_history_without_latest_student(student_text)
-    mode = current_session["mode"]
+    mode = browser_runtime.get().state["mode"]
     pdf_context = session_context_for_mode(mode)
 
     if mode == "text":
-        return ollama_client.generate_editor_response_stream(
+        return browser_runtime.get().client.generate_editor_response_stream(
             student_input=student_text,
             pdf_context=pdf_context,
             conversation_history=conversation_history
         )
 
-    return ollama_client.generate_socratic_response_stream(
+    return browser_runtime.get().client.generate_socratic_response_stream(
         student_input=student_text,
         pdf_context=pdf_context,
         conversation_history=conversation_history
     )
+
+
+async def stream_bot_response(student_text: str, on_queued=None, ticket=None):
+    ticket = ticket or inference_queue.register()
+    try:
+        if on_queued and inference_queue.active >= inference_queue.capacity:
+            await on_queued(inference_queue.position(ticket))
+        async with inference_queue.slot(ticket):
+            async for chunk in build_bot_stream(student_text):
+                yield chunk
+    finally:
+        await inference_queue.discard(ticket)
 
 
 async def generate_bot_response(student_text: str, on_chunk=None) -> str:
@@ -545,7 +556,7 @@ async def generate_bot_response(student_text: str, on_chunk=None) -> str:
                 await on_chunk(chunk)
 
     full_response = full_response.strip()
-    if current_session["mode"] == "voice":
+    if browser_runtime.get().state["mode"] == "voice":
         return ensure_socratic_question(full_response)
     return full_response
 
@@ -565,25 +576,27 @@ async def conversation_page():
 @app.get("/health")
 async def health_check():
     """Health check endpoint."""
-    ollama_status = ollama_client.check_connection()
-    available_models = ollama_client.available_models() if ollama_status else []
-    model_available = ollama_client.model_available(available_models) if ollama_status else False
+    client = browser_runtime.get().client
+    available_models = await asyncio.to_thread(client.available_models)
+    ollama_status = bool(available_models)
+    model_available = browser_runtime.get().client.model_available(available_models) if ollama_status else False
 
     return {
         "status": "healthy",
         "ollama_connected": ollama_status,
-        "ollama_base_url": ollama_client.base_url,
-        "ollama_model": ollama_client.model,
+        "backend": "vllm" if isinstance(client, VLLMClient) else "ollama",
+        "ollama_base_url": browser_runtime.get().client.base_url,
+        "ollama_model": browser_runtime.get().client.model,
         "ollama_model_available": model_available,
         "available_models": available_models,
-        "recommended_models": RECOMMENDED_OLLAMA_MODELS,
-        "default_model": OllamaClient.DEFAULT_MODEL,
+        "recommended_models": [client.model] if isinstance(client, VLLMClient) else RECOMMENDED_OLLAMA_MODELS,
+        "default_model": make_text_client().model,
         "default_whisper_model": DEFAULT_WHISPER_MODEL,
         "supported_whisper_models": sorted(SUPPORTED_WHISPER_MODELS),
         "model_hint": ollama_model_hint(),
-        "pdf_uploaded": current_session["pdf_uploaded"],
-        "session_active": current_session["session_active"],
-        "mode": current_session["mode"]
+        "pdf_uploaded": browser_runtime.get().state["pdf_uploaded"],
+        "session_active": browser_runtime.get().state["session_active"],
+        "mode": browser_runtime.get().state["mode"]
     }
 
 
@@ -604,7 +617,7 @@ async def upload_pdf(
     os.makedirs(upload_dir, exist_ok=True)
 
     # Use UTC for filenames to keep ordering consistent across timezones
-    temp_path = os.path.join(upload_dir, f"temp_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.pdf")
+    temp_path = os.path.join(upload_dir, f"temp_{uuid4().hex}.pdf")
 
     try:
         with open(temp_path, "wb") as buffer:
@@ -621,7 +634,12 @@ async def upload_pdf(
         if not pdf_context.strip() or context_summary.get("low_confidence_extraction"):
             raise HTTPException(status_code=400, detail=pdf_extraction_error(context_summary))
 
-        paper_anchor = choose_paper_anchor(pdf_context, model=ollama_model)
+        paper_anchor = extract_paper_anchor(pdf_context)
+        if paper_anchor["source"] != "abstract":
+            async with inference_queue.slot():
+                paper_anchor = await asyncio.to_thread(choose_paper_anchor, pdf_context, ollama_model)
+        else:
+            paper_anchor["synthesis_attempted"] = False
         return store_processed_pdf(file.filename, temp_path, context_stats, context_summary, paper_anchor)
 
     except HTTPException:
@@ -662,7 +680,7 @@ async def upload_pdf_stream(
             os.makedirs(upload_dir, exist_ok=True)
             temp_path = os.path.join(
                 upload_dir,
-                f"temp_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.pdf"
+                f"temp_{uuid4().hex}.pdf"
             )
 
             yield event({"type": "status", "step": "save", "status": "active", "message": "Saving PDF"})
@@ -723,7 +741,8 @@ async def upload_pdf_stream(
                     "status": "active",
                     "message": "Synthesizing short paper anchor"
                 })
-                synthesized_anchor = synthesize_paper_anchor(pdf_context, model=ollama_model)
+                async with inference_queue.slot():
+                    synthesized_anchor = await asyncio.to_thread(synthesize_paper_anchor, pdf_context, ollama_model)
                 if synthesized_anchor.get("text"):
                     paper_anchor = synthesized_anchor
                     paper_anchor["synthesis_attempted"] = True
@@ -771,6 +790,8 @@ async def start_session(request: SessionStartRequest):
     """
     Initialize conversation session with Ollama and optional Whisper voice input.
     """
+    if microphone_lock.locked() and browser_runtime.get().state["whisper_stt"]:
+        raise HTTPException(409, "Close the active voice conversation before starting another.")
     mode = normalize_session_mode(request.mode)
     requested_model = normalize_ollama_model(request.ollama_model)
     whisper_model = normalize_whisper_model(request.whisper_model)
@@ -782,12 +803,12 @@ async def start_session(request: SessionStartRequest):
         f"phrase_timeout={phrase_timeout}s)"
     )
 
-    if not current_session["pdf_uploaded"]:
+    if not browser_runtime.get().state["pdf_uploaded"]:
         raise HTTPException(status_code=400, detail="No PDF uploaded")
 
     try:
-        ensure_ollama_ready(requested_model)
-        ollama_client.set_model(requested_model)
+        await asyncio.to_thread(ensure_ollama_ready, requested_model)
+        browser_runtime.get().client.set_model(requested_model)
 
         WhisperSTT = get_whisper_stt_class() if mode == "voice" else None
         if mode == "voice" and not WhisperSTT.list_microphones():
@@ -802,20 +823,20 @@ async def start_session(request: SessionStartRequest):
         stop_active_voice_session()
 
         # Start conversation session
-        session_metadata = dict(current_session["pdf_metadata"])
+        session_metadata = dict(browser_runtime.get().state["pdf_metadata"])
         session_metadata["mode"] = mode
         session_metadata["ollama_model"] = requested_model
-        session_metadata["paper_anchor_source"] = current_session["paper_anchor_source"]
-        session_metadata["paper_anchor_words"] = len(current_session["paper_anchor"].split())
-        session_metadata["paper_anchor"] = current_session["paper_anchor"]
-        session_id = conversation_manager.start_session(
-            pdf_context=current_session["pdf_context"],
+        session_metadata["paper_anchor_source"] = browser_runtime.get().state["paper_anchor_source"]
+        session_metadata["paper_anchor_words"] = len(browser_runtime.get().state["paper_anchor"].split())
+        session_metadata["paper_anchor"] = browser_runtime.get().state["paper_anchor"]
+        session_id = browser_runtime.get().conversation.start_session(
+            pdf_context=browser_runtime.get().state["pdf_context"],
             pdf_metadata=session_metadata
         )
 
         # Get initial bot greeting from Ollama
-        initial_response = ollama_client.initialize_context(
-            current_session["pdf_context"],
+        initial_response = browser_runtime.get().client.initialize_context(
+            browser_runtime.get().state["pdf_context"],
             mode=mode
         )
         if initial_response.get("error"):
@@ -823,26 +844,26 @@ async def start_session(request: SessionStartRequest):
         bot_message = initial_response.get("response", "Hello! Let's discuss your essay.")
 
         # Add to conversation
-        conversation_manager.add_message('bot', bot_message)
+        browser_runtime.get().conversation.add_message('bot', bot_message)
         if mode == "voice":
             refresh_socratic_memory()
 
         if mode == "voice":
             # Initialize Whisper STT with user-specified timeout from slider
             print(f"[WHISPER] Initializing with phrase_timeout={phrase_timeout}s")
-            current_session["whisper_stt"] = WhisperSTT(
+            browser_runtime.get().state["whisper_stt"] = WhisperSTT(
                 model=whisper_model,
                 phrase_timeout=phrase_timeout,  # From slider on upload page
                 record_timeout=2.0,
                 debug=False
             )
-            print(f"[WHISPER] Initialized. Timeout value in STT: {current_session['whisper_stt'].phrase_timeout}s")
+            print(f"[WHISPER] Initialized. Timeout value in STT: {browser_runtime.get().state['whisper_stt'].phrase_timeout}s")
         else:
-            current_session["whisper_stt"] = None
+            browser_runtime.get().state["whisper_stt"] = None
 
-        current_session["session_active"] = True
-        current_session["mode"] = mode
-        current_session["ollama_model"] = requested_model
+        browser_runtime.get().state["session_active"] = True
+        browser_runtime.get().state["mode"] = mode
+        browser_runtime.get().state["ollama_model"] = requested_model
 
         return {
             "success": True,
@@ -862,17 +883,17 @@ async def start_session(request: SessionStartRequest):
 async def session_state():
     """Return the current in-memory session state for the browser UI."""
     return {
-        "pdf_uploaded": current_session["pdf_uploaded"],
-        "session_active": current_session["session_active"],
-        "mode": current_session["mode"],
-        "ollama_model": current_session["ollama_model"],
-        "metadata": current_session["pdf_metadata"],
-        "context": current_session["pdf_context_stats"],
+        "pdf_uploaded": browser_runtime.get().state["pdf_uploaded"],
+        "session_active": browser_runtime.get().state["session_active"],
+        "mode": browser_runtime.get().state["mode"],
+        "ollama_model": browser_runtime.get().state["ollama_model"],
+        "metadata": browser_runtime.get().state["pdf_metadata"],
+        "context": browser_runtime.get().state["pdf_context_stats"],
         "active_context_words": active_model_context_word_count()
-        if current_session["session_active"]
+        if browser_runtime.get().state["session_active"]
         else 0,
-        "conversation": conversation_manager.get_conversation_history()
-        if current_session["session_active"]
+        "conversation": browser_runtime.get().conversation.get_conversation_history()
+        if browser_runtime.get().state["session_active"]
         else []
     }
 
@@ -882,22 +903,22 @@ async def send_text_message(request: MessageRequest):
     """
     Submit a typed student message and return the editor response.
     """
-    if not current_session["session_active"]:
+    if not browser_runtime.get().state["session_active"]:
         raise HTTPException(status_code=400, detail="No active session")
 
-    if current_session["mode"] != "text":
+    if browser_runtime.get().state["mode"] != "text":
         raise HTTPException(status_code=400, detail="Typed messages are available in text mode only")
 
     text = request.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="Message text is required")
 
-    ensure_ollama_ready()
+    await asyncio.to_thread(ensure_ollama_ready)
 
     try:
-        student_message = conversation_manager.add_message('student', text)
+        student_message = browser_runtime.get().conversation.add_message('student', text)
         bot_text = await generate_bot_response(text)
-        bot_message = conversation_manager.add_message('bot', bot_text)
+        bot_message = browser_runtime.get().conversation.add_message('bot', bot_text)
 
         return {
             "success": True,
@@ -913,21 +934,22 @@ async def stream_text_message(request: MessageRequest):
     """
     Submit a typed student message and stream the editor response as NDJSON.
     """
-    if not current_session["session_active"]:
+    if not browser_runtime.get().state["session_active"]:
         raise HTTPException(status_code=400, detail="No active session")
 
-    if current_session["mode"] != "text":
+    if browser_runtime.get().state["mode"] != "text":
         raise HTTPException(status_code=400, detail="Typed messages are available in text mode only")
 
     text = request.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="Message text is required")
 
-    ensure_ollama_ready()
+    await asyncio.to_thread(ensure_ollama_ready)
 
     async def response_events():
+        ticket = None
         try:
-            student_message = conversation_manager.add_message('student', text)
+            student_message = browser_runtime.get().conversation.add_message('student', text)
             yield json.dumps({
                 "type": "student_message",
                 "student_message": student_message
@@ -936,14 +958,16 @@ async def stream_text_message(request: MessageRequest):
             full_response = ""
             started_at = time.monotonic()
             first_chunk_at = None
+            ticket = inference_queue.register()
             yield json.dumps({
                 "type": "status",
                 "status": "waiting_for_model",
-                "model": current_session["ollama_model"],
+                "queue_position": inference_queue.position(ticket) if inference_queue.active >= inference_queue.capacity else None,
+                "model": browser_runtime.get().state["ollama_model"],
                 "context_words": active_model_context_word_count()
             }) + "\n"
 
-            async for chunk in stream_bot_response(text):
+            async for chunk in stream_bot_response(text, ticket=ticket):
                 if not chunk:
                     continue
                 if first_chunk_at is None:
@@ -960,7 +984,7 @@ async def stream_text_message(request: MessageRequest):
                     "timestamp": datetime.now(timezone.utc).isoformat()
                 }) + "\n"
 
-            bot_message = conversation_manager.add_message('bot', full_response.strip())
+            bot_message = browser_runtime.get().conversation.add_message('bot', full_response.strip())
             yield json.dumps({
                 "type": "bot_response_complete",
                 "bot_message": bot_message,
@@ -969,7 +993,7 @@ async def stream_text_message(request: MessageRequest):
                     if first_chunk_at else None,
                     "total_s": round(time.monotonic() - started_at, 2),
                     "context_words": active_model_context_word_count(),
-                    "model": current_session["ollama_model"]
+                    "model": browser_runtime.get().state["ollama_model"]
                 }
             }) + "\n"
 
@@ -978,6 +1002,10 @@ async def stream_text_message(request: MessageRequest):
                 "type": "error",
                 "message": f"Error generating response: {str(e)}"
             }) + "\n"
+
+        finally:
+            if ticket:
+                await inference_queue.discard(ticket)
 
     return StreamingResponse(response_events(), media_type="application/x-ndjson")
 
@@ -990,41 +1018,46 @@ async def websocket_conversation(websocket: WebSocket):
     """
     await websocket.accept()
 
-    if not current_session["session_active"]:
+    if not browser_runtime.get().state["session_active"]:
         await websocket.send_json({"type": "error", "message": "No active session"})
         await websocket.close()
         return
 
-    if current_session["mode"] != "voice":
+    if browser_runtime.get().state["mode"] != "voice":
         await websocket.send_json({"type": "error", "message": "Current session is not in voice mode"})
         await websocket.close()
         return
 
-    whisper_stt = current_session["whisper_stt"]
+    whisper_stt = browser_runtime.get().state["whisper_stt"]
 
     if not whisper_stt:
         await websocket.send_json({"type": "error", "message": "Whisper not initialized"})
         await websocket.close()
         return
 
+    if microphone_lock.locked():
+        await websocket.send_json({"type": "error", "message": "The server microphone is already in use."})
+        await websocket.close(code=1013)
+        return
+    await microphone_lock.acquire()
+
     def pause_voice_recording():
         # Stop recording before LLM work so responding/analyzing audio cannot enter the next turn.
         whisper_stt.stop_listening(clear_audio_queue=True)
 
     def resume_voice_recording():
-        if current_session["session_active"] and current_session["mode"] == "voice":
+        if browser_runtime.get().state["whisper_stt"] is whisper_stt:
             whisper_stt.clear_audio_queue()
             whisper_stt.start_listening()
 
-    # Start listening
-    whisper_stt.start_listening()
-
+    listener = asyncio.create_task(websocket.receive())
     try:
+        whisper_stt.start_listening()
         # Send ready signal
         await websocket.send_json({"type": "ready", "message": "Listening started"})
 
         # Send conversation history (including initial bot greeting)
-        for msg in conversation_manager.get_conversation_history():
+        for msg in browser_runtime.get().conversation.get_conversation_history():
             await websocket.send_json({
                 "type": "bot_response" if msg['speaker'] == 'bot' else "transcription",
                 "text": msg['text'],
@@ -1037,9 +1070,12 @@ async def websocket_conversation(websocket: WebSocket):
         last_pausing_time = None
 
         # Main loop: process audio and handle transcription
-        while True:
-            # Process audio queue - returns single dict or None
-            result = whisper_stt.process_audio_queue()
+        while browser_runtime.get().state["whisper_stt"] is whisper_stt:
+            if listener.done():
+                if listener.result()["type"] == "websocket.disconnect":
+                    break
+                listener = asyncio.create_task(websocket.receive())
+            result = await asyncio.to_thread(whisper_stt.process_audio_queue)
 
             if result:
                 # Handle pausing state (countdown)
@@ -1087,7 +1123,7 @@ async def websocket_conversation(websocket: WebSocket):
                     })
 
                     # Add student message to conversation
-                    conversation_manager.add_message('student', text)
+                    browser_runtime.get().conversation.add_message('student', text)
 
                     # Send "analyzing" status
                     await websocket.send_json({"type": "status", "status": "analyzing"})
@@ -1096,7 +1132,7 @@ async def websocket_conversation(websocket: WebSocket):
                     await websocket.send_json({
                         "type": "status",
                         "status": "waiting_for_model",
-                        "model": current_session["ollama_model"],
+                        "model": browser_runtime.get().state["ollama_model"],
                         "context_words": active_model_context_word_count()
                     })
 
@@ -1104,7 +1140,10 @@ async def websocket_conversation(websocket: WebSocket):
                     started_at = time.monotonic()
                     first_chunk_at = None
 
-                    async for chunk in stream_bot_response(text):
+                    async def on_queued(position):
+                        await websocket.send_json({"type": "status", "status": "waiting_for_model", "queue_position": position})
+
+                    async for chunk in stream_bot_response(text, on_queued):
                         if not chunk:
                             continue
                         if first_chunk_at is None:
@@ -1143,12 +1182,12 @@ async def websocket_conversation(websocket: WebSocket):
                             if first_chunk_at else None,
                             "total_s": round(time.monotonic() - started_at, 2),
                             "context_words": active_model_context_word_count(),
-                            "model": current_session["ollama_model"]
+                            "model": browser_runtime.get().state["ollama_model"]
                         }
                     })
 
                     # Add bot response to conversation
-                    conversation_manager.add_message('bot', full_response)
+                    browser_runtime.get().conversation.add_message('bot', full_response)
                     refresh_socratic_memory()
 
                     # Return to listening status
@@ -1183,9 +1222,12 @@ async def websocket_conversation(websocket: WebSocket):
         print(f"WebSocket error: {e}")
         await websocket.send_json({"type": "error", "message": str(e)})
     finally:
-        # Clean up
-        if whisper_stt:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+        try:
             whisper_stt.stop_listening()
+        finally:
+            microphone_lock.release()
 
 
 @app.post("/end-session")
@@ -1193,16 +1235,16 @@ async def end_session():
     """
     End the current session and save conversation.
     """
-    if not current_session["session_active"]:
+    if not browser_runtime.get().state["session_active"]:
         raise HTTPException(status_code=400, detail="No active session")
 
     try:
         # Save final conversation
-        filepath = conversation_manager.save_session()
+        filepath = browser_runtime.get().conversation.save_session()
 
         # Export as text
-        text_filepath = conversation_manager.export_as_text()
-        message_count = len(conversation_manager.conversation)
+        text_filepath = browser_runtime.get().conversation.export_as_text()
+        message_count = len(browser_runtime.get().conversation.conversation)
 
         # Clean up
         reset_runtime_session()
@@ -1222,14 +1264,16 @@ async def end_session():
 @app.get("/sessions")
 async def list_sessions():
     """List all saved conversation sessions."""
-    sessions = conversation_manager.list_sessions()
+    sessions = browser_runtime.get().conversation.list_sessions()
     return {"sessions": sessions}
 
 
 @app.get("/sessions/{session_id}")
 async def get_session(session_id: str):
     """Get details of a specific session."""
-    session = conversation_manager.read_session(session_id)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d{6})?", session_id):
+        raise HTTPException(404, "Session not found")
+    session = browser_runtime.get().conversation.read_session(session_id)
     if session:
         return {
             "session_id": session.get("session_id"),
@@ -1254,23 +1298,30 @@ async def list_microphones():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+pilot_api = PilotAPI(
+    inference_queue, make_text_client, make_vision_client, ensure_socratic_question,
+    "conversations/pilot",
+)
+app.include_router(pilot_api.router)
+
+
+@app.get("/admin/api/stats")
+async def inference_stats():
+    active_browsers = sum(
+        time.monotonic() - session.last_seen < 300 or bool(session.state["whisper_stt"])
+        for session in browser_sessions.values()
+    )
+    return {"active_users": active_browsers + len(pilot_api.active_users()), **inference_queue.snapshot()}
+
+
+@app.get("/admin/dashboard", response_class=HTMLResponse)
+async def inference_dashboard():
+    return FileResponse("static/dashboard.html")
+
+
 if __name__ == "__main__":
-    print("=" * 70)
-    print("Socratic Oracle - Starting Server")
-    print("=" * 70)
-
-    # Check Ollama connection
-    print("\nChecking Ollama connection...")
-    if ollama_client.check_connection():
-        print(f"✓ Ollama is running ({ollama_client.model})")
-    else:
-        print("✗ WARNING: Ollama is not running!")
-        print("  Start it with: ollama serve")
-
+    client = make_text_client()
+    print(f"Socratic Oracle · Model server: {client.base_url} ({client.model})")
     host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "8000"))
-
-    print(f"\nServer will start at: http://{host}:{port}")
-    print("Press Ctrl+C to stop\n")
-
     uvicorn.run(app, host=host, port=port, log_level="info")

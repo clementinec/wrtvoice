@@ -598,7 +598,8 @@
                     thinkingIndicator.classList.add('visible');
                     break;
                 case 'waiting_for_model':
-                    statusText.textContent = `Waiting for ${data.model || 'model'}`
+                    statusText.textContent = data.queue_position ? 'In queue, position ' + data.queue_position
+                        : `Waiting for ${data.model || 'model'}`
                         + (data.context_words ? ` (${data.context_words} context words)...` : '...');
                     thinkingIndicator.classList.add('visible');
                     break;
